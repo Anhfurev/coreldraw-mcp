@@ -57,6 +57,26 @@ _PANEL_SIZE_MATCH_TOL = 0.20  # 正/背允许 20%（一侧含号码时包围盒�
 _MOCKUP_NAME_HINTS = ("mockup", "mock", "preview", "mannequin", "3d", "worn")
 _NAME_SHORT_NUM = "REF_SHORT_NUM"
 _DIGIT_NUMBER_RE = re.compile(r"^\s*\d{1,3}\s*$")
+# 短裤模板旁常见的尺码/性别标记（可选；有则用于按尺码匹配模板，没有也不挡生成）
+_SIZE_CODE_RE = re.compile(
+    r"^\s*(XXXXL|XXXL|XXL|XL|L|M|S|XS|XXS|3XL|4XL|2XL)\s*$",
+    re.IGNORECASE,
+)
+_SHORTS_MARKER_RE = re.compile(
+    r"^\s*(SUNDAG|ER|EM|эрэгтэй|эмэгтэй)\s*$",
+    re.IGNORECASE,
+)
+_NO_USABLE_SHORTS_MSG = (
+    "Nothing generated: no usable shorts template on this page — "
+    "a shorts template needs TWO flat print panels of similar size plus ONE number "
+    "(named REF_* or plain digit text like \"9\"). "
+    "Optional labels XL/L/M… and SUNDAG or ER/EM help match templates to sizes; "
+    "they are not required. Worn mockups do not count. "
+    "Generate removes the template row(s) it used — put a fresh shorts template "
+    "on the page for another batch."
+)
+# 短裤号码可比球衣字矮；材料标签仍用 _is_material_label，纯数字单独放宽
+_MIN_DIGIT_TEXT_HEIGHT = 8.0
 
 # 多位数号码的字间距（实测 -15 紧凑且自然，-30 过挤）
 _MULTI_CHAR_SPACING = -15.0
@@ -116,6 +136,27 @@ def _name_or_layer_looks_mockup(shape) -> bool:
 def _is_digit_number_text(content: str) -> bool:
     """短裤/球衣号码：纯数字（可含空格），1~3 位。"""
     return bool(_DIGIT_NUMBER_RE.match(content or ""))
+
+
+def _normalize_size_code(content: str) -> str | None:
+    """从文字内容提取尺码码（XL/L/M…）；不是尺码则返回 None。"""
+    m = _SIZE_CODE_RE.match((content or "").strip())
+    return m.group(1).upper() if m else None
+
+
+def _normalize_shorts_marker(content: str) -> str | None:
+    """SUNDAG / ER / EM（或 эрэгтэй/эмэгтэй）标记；没有则 None。"""
+    raw = (content or "").strip()
+    m = _SHORTS_MARKER_RE.match(raw)
+    if not m:
+        return None
+    token = m.group(1)
+    low = token.lower()
+    if low in ("эрэгтэй", "er"):
+        return "ER"
+    if low in ("эмэгтэй", "em"):
+        return "EM"
+    return token.upper()
 
 
 def _is_panel_shape(shape) -> bool:
@@ -202,7 +243,9 @@ def _collect(doc) -> tuple[list[dict], list[dict]]:
     这里的性能优化必须等搞清楚两者的精确差异后再做，不能为了快而牺牲正确性。
 
     短裤号码经常没有 REF_* 名字（用户模板上只是普通美术字 "9"），因此这里也会收集
-    纯数字文字，供 _build_rows 挂到 shorts 行上。"""
+    纯数字文字，供 _build_rows 挂到 shorts 行上。
+
+    另外收集可选的尺码/标记文字（XL、SUNDAG、ER/EM）——可矮可窄，不算材料标签冲突。"""
     texts, panels = [], []
     shapes = doc.ActivePage.Shapes
     for i in range(1, shapes.Count + 1):
@@ -228,20 +271,40 @@ def _collect(doc) -> tuple[list[dict], list[dict]]:
             })
             continue
 
-        # 未命名的短裤/球衣号码：Type=文字且内容是 1~3 位数字
         try:
             is_text = s.Type == _CDR_TEXT
         except Exception:
             is_text = False
-        if is_text and not _is_material_label(w, h):
-            content = _read_text(s)
-            if _is_digit_number_text(content):
-                texts.append({
-                    "shape": s,
-                    "name": _NAME_SHORT_NUM,
-                    "x": x, "y": y, "w": w, "h": h,
-                    "loose_digit": True,
-                })
+        if not is_text:
+            continue
+
+        content = _read_text(s)
+        size_code = _normalize_size_code(content)
+        marker = _normalize_shorts_marker(content)
+        if size_code or marker:
+            texts.append({
+                "shape": s,
+                "name": "",
+                "x": x, "y": y, "w": w, "h": h,
+                "annotation": True,
+                "garment_size": size_code,
+                "marker": marker,
+                "content": content,
+            })
+            continue
+
+        # 未命名号码：允许比姓名矮（短裤数字常 <20mm），但仍排除真正的材料小标签
+        if h < _MIN_DIGIT_TEXT_HEIGHT:
+            continue
+        if _is_material_label(w, h) and not _is_digit_number_text(content):
+            continue
+        if _is_digit_number_text(content):
+            texts.append({
+                "shape": s,
+                "name": _NAME_SHORT_NUM,
+                "x": x, "y": y, "w": w, "h": h,
+                "loose_digit": True,
+            })
     return texts, panels
 
 
@@ -385,13 +448,23 @@ def _pair_panels(panels: list[dict]) -> list[dict]:
     return sorted(pairs, key=lambda r: -r["anchor_y"])
 
 
+def _text_on_row_panels(t: dict, row: dict) -> bool:
+    """文字中心是否落在该行某一面板的 X 范围内（±5mm）。"""
+    cx = t["x"] + t["w"] / 2
+    panels_for_row = [p for p in (row.get("front_panel"), row.get("back_panel")) if p]
+    if not panels_for_row:
+        return True
+    return any(p["x"] - 5 <= cx <= p["x"] + p["w"] + 5 for p in panels_for_row)
+
+
 def _build_rows(texts: list[dict], panels: list[dict]) -> list[dict]:
     """Панелийн хосоор "нэг джерси/шорт = нэг мөр" гэж тодорхойлно (текст—нэр/дугаар/баг—0-ээс 4
     хүртэл ямар ч хослолоор байж болно, огт байхгүй байсан ч мөр гэж танигдана). Мөрийн
     дугаар 1 = хуудасны хамгийн дээд мөр。穿着 mockup 不进面板候选。
 
-    短裤行：若没有 REF_BACK_NUM，把 REF_SHORT_NUM / 未命名纯数字文字挂成号码，
-    这样 scan 和 set_jersey_players 都能改短裤上的 "9"。"""
+    短裤行：若没有 REF_BACK_NUM，把 REF_SHORT_NUM / 未命名纯数字文字挂成号码（正/背可各一），
+    这样 scan 和 set_jersey_players 都能改短裤上的 "9"。
+    可选注解：同一行附近的 XL… / SUNDAG / ER / EM 挂到 garment_size / marker。"""
     pairs = _pair_panels(panels)
     if not pairs:
         return []
@@ -405,11 +478,17 @@ def _build_rows(texts: list[dict], panels: list[dict]) -> list[dict]:
         "panel_h": p.get("panel_h"),
         "front_panel": p.get("front_panel"),
         "back_panel": p.get("back_panel"),
+        "garment_size": None,
+        "marker": None,
     } for i, p in enumerate(pairs)]
     row_anchors = [r["anchor_y"] for r in rows]
 
-    named = [t for t in texts if not t.get("loose_digit")]
+    named = [
+        t for t in texts
+        if not t.get("loose_digit") and not t.get("annotation")
+    ]
     loose_digits = [t for t in texts if t.get("loose_digit")]
+    annotations = [t for t in texts if t.get("annotation")]
 
     for t in named:
         nearest_anchor = min(row_anchors, key=lambda a: abs(a - t["y"]))
@@ -420,28 +499,43 @@ def _build_rows(texts: list[dict], panels: list[dict]) -> list[dict]:
                 if key == _NAME_SHORT_NUM:
                     if _NAME_BACK_NUM not in r["shapes"]:
                         r["shapes"][_NAME_BACK_NUM] = t
+                    elif _NAME_FRONT_NUM not in r["shapes"]:
+                        r["shapes"][_NAME_FRONT_NUM] = t
                 else:
                     r["shapes"][key] = t
                 break
 
-    # 未命名数字：只填还缺号码的行（短裤模板常见）
+    # 未命名数字：正/背各可挂一个（短裤两片都写 "9" 时两边都要改）
     for t in loose_digits:
         nearest_anchor = min(row_anchors, key=lambda a: abs(a - t["y"]))
         for r in rows:
             if r["anchor_y"] != nearest_anchor:
                 continue
-            if _NAME_BACK_NUM in r["shapes"] or _NAME_FRONT_NUM in r["shapes"]:
+            if not _text_on_row_panels(t, r):
                 break
-            # 数字中心应落在该行某一面板的 X 范围内，避免挂到隔壁球衣行
-            cx = t["x"] + t["w"] / 2
-            panels_for_row = [p for p in (r.get("front_panel"), r.get("back_panel")) if p]
-            if panels_for_row and not any(
-                p["x"] - 5 <= cx <= p["x"] + p["w"] + 5 for p in panels_for_row
-            ):
-                break
-            r["shapes"][_NAME_BACK_NUM] = t
+            if _NAME_BACK_NUM not in r["shapes"]:
+                r["shapes"][_NAME_BACK_NUM] = t
+            elif _NAME_FRONT_NUM not in r["shapes"]:
+                r["shapes"][_NAME_FRONT_NUM] = t
+            break
+
+    for t in annotations:
+        nearest_anchor = min(row_anchors, key=lambda a: abs(a - t["y"]))
+        for r in rows:
+            if r["anchor_y"] != nearest_anchor:
+                continue
+            # 注解可在面板旁，不强制落在面板 X 内；同 Y 最近行即可
+            if t.get("garment_size") and not r.get("garment_size"):
+                r["garment_size"] = t["garment_size"]
+            if t.get("marker") and not r.get("marker"):
+                r["marker"] = t["marker"]
             break
     return rows
+
+
+def _row_has_number(row: dict) -> bool:
+    shapes = row.get("shapes") or {}
+    return _NAME_BACK_NUM in shapes or _NAME_FRONT_NUM in shapes
 
 
 def _row_summary(row: dict, panels: list[dict], center_for: Optional[dict] = None) -> dict:
@@ -467,15 +561,20 @@ def _row_summary(row: dict, panels: list[dict], center_for: Optional[dict] = Non
         return round(t["x"] + t["w"] / 2 - center, 2)
 
     kind = row.get("kind") or "jersey"
+    number = _content(_NAME_BACK_NUM) or _content(_NAME_FRONT_NUM)
+    usable_shorts = kind == "shorts" and _row_has_number(row)
     return {
         "row": row["row"],
         "kind": kind,
         "panel_w": row.get("panel_w"),
         "panel_h": row.get("panel_h"),
         "name": _content(_NAME_BACK_NAME),
-        "number": _content(_NAME_BACK_NUM),
+        "number": number,
         "front_number": _content(_NAME_FRONT_NUM),
         "team": _content(_NAME_FRONT_TEAM),
+        "garment_size": row.get("garment_size"),
+        "marker": row.get("marker"),
+        "usable_shorts": usable_shorts,
         "y": round(row["anchor_y"], 1),
         "center_offset": {
             "back_name": _offset(_NAME_BACK_NAME),
@@ -487,8 +586,13 @@ def _row_summary(row: dict, panels: list[dict], center_for: Optional[dict] = Non
 
 def scan_jersey_rows() -> ToolResult:
     """扫描当前页面的所有球衣/短裤印刷行，返回行号、kind（jersey|shorts）、姓名、号码、
-    队名，以及居中偏移。短裤平板也会被识别（即使号码没有 REF_* 名字）。
-    行号 1 = 页面最上面那件，依次往下。穿着 mockup 不会进结果。"""
+    队名、可选 garment_size/marker，以及居中偏移。
+
+    Shorts template (usable): TWO flat print panels of similar size + ONE number
+    (REF_* name or plain digit text like "9"). Optional XL/L/M and SUNDAG or ER/EM
+    labels help match templates to roster sizes — they are NOT required.
+    Worn mockups are excluded. Row 1 = topmost on the page.
+    """
     conn = get_connection()
     if not conn.status.connected:
         return ToolResult.fail("CorelDRAW 未连接")
@@ -506,10 +610,12 @@ def scan_jersey_rows() -> ToolResult:
         ]
         shorts_n = sum(1 for s in summaries if s.get("kind") == "shorts")
         jersey_n = sum(1 for s in summaries if s.get("kind") != "shorts")
+        usable_shorts = [s for s in summaries if s.get("usable_shorts")]
         return {
             "total": len(rows),
             "jersey_rows": jersey_n,
             "shorts_rows": shorts_n,
+            "usable_shorts_rows": len(usable_shorts),
             "panels_found": len(panels),
             "rows": summaries,
         }
@@ -518,10 +624,35 @@ def scan_jersey_rows() -> ToolResult:
     if result["success"]:
         data = result["result"]
         return ToolResult.ok(
-            f"扫描到 {data['total']} 行（джерси {data['jersey_rows']} / шорт {data['shorts_rows']}）",
+            f"扫描到 {data['total']} 行（джерси {data['jersey_rows']} / "
+            f"шорт {data['shorts_rows']}，usable shorts {data['usable_shorts_rows']}）",
             **data,
         )
     return ToolResult.fail(result.get("error", "扫描球衣失败"))
+
+
+def list_usable_shorts_templates() -> ToolResult:
+    """List shorts rows that can be used as Generate templates.
+
+    A usable shorts template = two flat print panels (similar size) + at least one
+    number on the row. Optional size (XL…) and SUNDAG/ER/EM labels are returned when
+    present for size-matching, but are not required.
+
+    On failure returns a fixed English message explaining what to put on the page
+    and that Generate deletes the template rows it used.
+    """
+    scan = scan_jersey_rows()
+    if not scan.success:
+        return scan
+    data = scan.data or {}
+    usable = [r for r in data.get("rows", []) if r.get("usable_shorts")]
+    if not usable:
+        return ToolResult.fail(_NO_USABLE_SHORTS_MSG)
+    return ToolResult.ok(
+        f"{len(usable)} usable shorts template(s)",
+        total=len(usable),
+        templates=usable,
+    )
 
 
 def _apply_one(
@@ -535,13 +666,13 @@ def _apply_one(
     (crosshair мэдээлэлгүй үед ч ажиллах чадвартай хэвээр байлгах зорилготой)."""
     kind = row_obj.get("kind") or "jersey"
     jobs = []
-    # 短裤行通常只有一个号码、没有队名/姓名——不要硬写不存在的 REF_*
+    # 短裤行通常只有号码、没有队名/姓名——不要硬写不存在的 REF_*
     if kind != "shorts" and name:
         jobs.append((_NAME_BACK_NAME, name))
     if number:
+        # 正/背号码都写（短裤两片常各有一个 "9"；缺形状则下面 skipped）
         jobs.append((_NAME_BACK_NUM, number))
-        if kind != "shorts":
-            jobs.append((_NAME_FRONT_NUM, number))
+        jobs.append((_NAME_FRONT_NUM, number))
 
     changes = []
     for key, content in jobs:

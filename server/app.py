@@ -23,7 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agent.runner import SignageAgent
 from tools.jersey import (
+    delete_jersey_row,
     duplicate_jersey_rows,
+    list_usable_shorts_templates,
     resize_jersey_row,
     scan_jersey_rows,
     set_batch_header,
@@ -77,9 +79,11 @@ Then, ALWAYS output a fenced JSON code block — even if you truly find no playe
 can see in the photo:
 
 ```json
-[{"name": "...", "number": "...", "height_cm": "...", "weight_kg": "...", "chest_cm": "...", "shoulder_cm": "..."}]
+[{"name": "...", "number": "...", "size": "...", "height_cm": "...", "weight_kg": "...", "chest_cm": "...", "shoulder_cm": "..."}]
 ```
 
+size is a garment size code when visible (e.g. "XL", "L", "M") — used to match shorts
+templates that have the same size written on the page. Leave "" if not shown.
 height_cm/weight_kg/chest_cm/shoulder_cm are numbers as plain strings (e.g. "170"), not text like "170cm".
 Leave any field as an empty string "" if it is not visible. Never skip this block — a human
 will review it in an editable table before anything is written to production, specifically
@@ -674,6 +678,7 @@ if st.session_state.get("pending_roster"):
     scan_data = template_scan.data or {} if template_scan.success else {}
     scan_rows = scan_data.get("rows", [])
     source_row = None
+    chosen = None
     chosen_kind = "jersey"
     if scan_rows:
         def _row_label(r: dict) -> str:
@@ -682,17 +687,32 @@ if st.session_state.get("pending_roster"):
             size = ""
             if r.get("panel_w") and r.get("panel_h"):
                 size = f" · {r['panel_w']:.0f}×{r['panel_h']:.0f}mm"
+            extras = []
+            if r.get("garment_size"):
+                extras.append(str(r["garment_size"]))
+            if r.get("marker"):
+                extras.append(str(r["marker"]))
+            if r.get("kind") == "shorts" and r.get("usable_shorts"):
+                extras.append("usable")
+            extra = f" · {'/'.join(extras)}" if extras else ""
             return (
-                f"Мөр {r['row']} [{kind_tag}{size}]: "
+                f"Мөр {r['row']} [{kind_tag}{size}{extra}]: "
                 f"{r.get('team') or '—'} / {r.get('name') or '—'} #{r.get('number') or '—'}"
             )
 
         row_labels = [_row_label(r) for r in scan_rows]
         shorts_n = int(scan_data.get("shorts_rows") or sum(1 for r in scan_rows if r.get("kind") == "shorts"))
         jersey_n = int(scan_data.get("jersey_rows") or (len(scan_rows) - shorts_n))
+        usable_shorts_n = int(
+            scan_data.get("usable_shorts_rows")
+            or sum(1 for r in scan_rows if r.get("usable_shorts"))
+        )
         # Хэрэв зөвхөн шорт илэрвэл шортыг сонго; үгүй бол джерсиг илүүд үзнэ.
         if shorts_n and not jersey_n:
-            default_idx = next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0)
+            default_idx = next(
+                (i for i, r in enumerate(scan_rows) if r.get("usable_shorts")),
+                next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0),
+            )
         else:
             default_idx = next(
                 (
@@ -701,7 +721,10 @@ if st.session_state.get("pending_roster"):
                     and r.get("team") != "TEAM"
                     and r.get("name") != "NAME"
                 ),
-                next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0),
+                next(
+                    (i for i, r in enumerate(scan_rows) if r.get("usable_shorts")),
+                    next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0),
+                ),
             )
         chosen_label = st.selectbox(
             "🎯 Загвар (хэвлэлийн панел — mockup биш). Шорт үүсгэхийн тулд [🩳 шорт] мөрөө сонго.",
@@ -714,17 +737,25 @@ if st.session_state.get("pending_roster"):
         chosen_kind = chosen.get("kind") or "jersey"
         st.caption(
             f"Илэрсэн: джерси {jersey_n} · шорт {shorts_n} "
-            f"(дээд талын wearing mockup тооцогдохгүй)."
+            f"(usable shorts {usable_shorts_n}; дээд талын wearing mockup тооцогдохгүй)."
         )
         if chosen_kind == "shorts":
-            st.info(
-                "Сонгосон мөр = шортын хэвлэлийн панел. "
-                "«Start Shorts» дарж дугаарыг л солино (джерсийн биеийн хэмжээгээр resize хийхгүй)."
-            )
+            if chosen.get("usable_shorts"):
+                st.info(
+                    "Сонгосон мөр = usable шорт загвар (2 панел + дугаар). "
+                    "«Start Shorts» зөвхөн дугаар солино; XL/SUNDAG/ER/EM байвал "
+                    "хүснэгтийн size-тай тааруулна. Generate дууссаны дараа загвар мөрийг устгана."
+                )
+            else:
+                st.warning(
+                    "Энэ шорт мөрөнд дугаар илрээгүй — usable биш. "
+                    "Панел дээр нэг тоо (жишээ нь \"9\") байлгаарай. "
+                    "XL / SUNDAG / ER/EM нэмэлт (заавал биш)."
+                )
         elif shorts_n == 0:
             st.warning(
                 "Шортын панел илрээгүй. CorelDRAW дээр шортын ХАВТГАЙ 2 панел "
-                "(зүүн/баруун, ойролцоо хэмжээтэй) байгаа эсэхээ шалгаарай — mockup биш."
+                "(зүүн/баруун, ойролцоо хэмжээтэй) + нэг дугаар байгаа эсэхээ шалгаарай — mockup биш."
             )
     else:
         st.error(
@@ -739,7 +770,10 @@ if st.session_state.get("pending_roster"):
     roster = st.session_state.pending_roster
     if roster:
         # Хэрэглэгчийн дараалал: нэр → цээж/мөрний урт/урт/өргөн (нэрний ард) → өндөр/жин → дугаар (СҮҮЛД).
-        preview_cols = ["name", "chest_cm", "shoulder_cm", "length_cm", "width_cm", "height_cm", "weight_kg", "number"]
+        preview_cols = [
+            "name", "size", "chest_cm", "shoulder_cm", "length_cm", "width_cm",
+            "height_cm", "weight_kg", "number",
+        ]
         preview_df = pd.DataFrame(roster)
         for c in preview_cols:
             if c not in preview_df.columns:
@@ -781,7 +815,11 @@ if st.session_state.get("pending_roster"):
             # Джерси дээр нэрийг үргэлж том үсгээр бичнэ (жишээ нь "Anu" → "ANU") —
             # хэрэглэгчийн тодорхой хүсэлт; хүснэгтэд харуулж буй бичлэгийг өөрчлөхгүй,
             # зөвхөн CorelDRAW руу бичихдээ л том үсэгжүүлнэ.
-            {"name": str(r.get("name", "")).upper(), "number": r.get("number", "")}
+            {
+                "name": str(r.get("name", "")).upper(),
+                "number": r.get("number", ""),
+                "size": str(r.get("size") or "").strip().upper(),
+            }
             for r in roster
             if r.get("name") or r.get("number")
         ]
@@ -800,6 +838,15 @@ if st.session_state.get("pending_roster"):
             for r in roster
             if r.get("name") or r.get("number")
         ]
+
+    def _pick_shorts_source_row(person_size: str, fallback: int, templates: list[dict]) -> int:
+        """Roster size-тай таарах usable shorts загвар; олдохгүй бол fallback."""
+        want = (person_size or "").strip().upper()
+        if want:
+            for t in templates:
+                if (t.get("garment_size") or "").upper() == want:
+                    return int(t["row"])
+        return fallback
 
     col1, col2, col3, col4 = st.columns([1, 1, 1, 1])
     with col1:
@@ -831,12 +878,30 @@ if st.session_state.get("pending_roster"):
             st.error("Джерси үүсгэхийн тулд [👕 джерси] мөрөө сонго.")
             return
 
+        shorts_templates: list[dict] = []
+        if kind == "shorts":
+            usable = list_usable_shorts_templates()
+            if not usable.success:
+                st.error(usable.error or usable.message)
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": f"❌ {usable.error or usable.message}"}
+                )
+                return
+            shorts_templates = (usable.data or {}).get("templates", [])
+            if chosen and not chosen.get("usable_shorts"):
+                st.error(
+                    "Сонгосон шорт мөр usable биш (дугаар олдсонгүй). "
+                    "Дугаартай [🩳 шорт · usable] мөрөө сонго, эсвэл панел дээр тоо бич."
+                )
+                return
+
         total_before = scan_jersey_rows()
         total_before = (total_before.data or {}).get("total", 0) if total_before.success else 0
         sizes = _roster_sizes()
         do_resize = kind != "shorts"
 
         new_rows: list[int] = []
+        used_template_rows: set[int] = set()
         dup_error = None
         resize_errors = []
         progress_bar = st.progress(0.0)
@@ -847,7 +912,15 @@ if st.session_state.get("pending_roster"):
             for i, (width_cm, length_cm) in enumerate(sizes):
                 who = people[i].get("name") or people[i].get("number") or f"#{i + 1}"
                 progress_text.info(f"⏳ {i + 1}/{len(sizes)} — «{who}» {label} үүсгэж байна…")
-                dup_result = duplicate_jersey_rows(source_row=source_row, count=1)
+                src = source_row
+                if kind == "shorts":
+                    src = _pick_shorts_source_row(
+                        people[i].get("size") or "", source_row, shorts_templates,
+                    )
+                    used_template_rows.add(src)
+                else:
+                    used_template_rows.add(source_row)
+                dup_result = duplicate_jersey_rows(source_row=src, count=1)
                 if not dup_result.success:
                     dup_error = f"{i + 1}-р хүн дээр зогсов: {dup_result.error}"
                     break
@@ -875,7 +948,10 @@ if st.session_state.get("pending_roster"):
             )
             return
 
-        fill_updates = [{"row": r, **p} for r, p in zip(new_rows, people)]
+        fill_updates = [
+            {"row": r, "name": p.get("name", ""), "number": p.get("number", "")}
+            for r, p in zip(new_rows, people)
+        ]
         fill_result = set_jersey_players(fill_updates, dry_run=False)
         if not fill_result.success:
             st.error(fill_result.error)
@@ -896,15 +972,35 @@ if st.session_state.get("pending_roster"):
         header_bits = [b for b in (gender_tag.upper(), (sport or "").upper(),
                                    material, "зай 20mm") if b]
         set_batch_header(" · ".join(header_bits))
+
+        # Generate removes templates it used — шинэ багцад дахин загвар тавина
+        deleted_templates: list[int] = []
+        if kind == "shorts" and used_template_rows:
+            # Устгахдаа дээрээс доош (өндөр row # → бага) устгавал доод мөрүүдийн
+            # дугаар солигдохгүй — эхлээд том row-оос эхэлнэ.
+            for tmpl_row in sorted(used_template_rows, reverse=True):
+                del_res = delete_jersey_row(tmpl_row)
+                if del_res.success:
+                    deleted_templates.append(tmpl_row)
+                else:
+                    st.warning(
+                        f"Загвар мөр {tmpl_row} устгаж чадсангүй: "
+                        f"{del_res.error or del_res.message}"
+                    )
+
         st.success(f"{len(people)} {label} үүсгэж, мэдээллийг бичлээ!")
 
         resized_count = sum(1 for w, l in sizes if do_resize and w and l and w > 0 and l > 0)
         labels_created = sum(
             r.get("labels_created", 0) for r in (mat_result.data or {}).get("results", [])
         ) if mat_result.success else 0
+        tmpl_note = (
+            f"загвар мөр {sorted(used_template_rows)} ашигласан"
+            + (f", устгасан: {sorted(deleted_templates)}" if deleted_templates else "")
+        )
         summary = (
             f"✅ {len(people)} {label} үүсгэлээ ({new_rows[0]}-{new_rows[-1]}-р мөр, "
-            f"{source_row}-р мөрийг загвар болгосон). "
+            f"{tmpl_note}). "
             f"Материал «{material}» — {labels_written} шошгонд бичив"
             + (f" ({labels_created}-ыг нь шинээр үүсгэв). " if labels_created else ". ")
         )
@@ -915,7 +1011,10 @@ if st.session_state.get("pending_roster"):
                    if resized_count < len(people) else ".")
             )
         else:
-            summary += "Шорт: панелийн хэмжээг өөрчлөөгүй (зөвхөн дугаар)."
+            summary += (
+                "Шорт: панелийн хэмжээг өөрчлөөгүй (зөвхөн дугаар). "
+                "Дараагийн багцад шинэ шорт загвар тавина."
+            )
         st.session_state.messages.append({"role": "assistant", "content": summary})
         del st.session_state.pending_roster
         st.rerun()

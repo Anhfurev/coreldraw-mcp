@@ -13,6 +13,7 @@
 
 ---
 
+[2026-12-01 14:00] FIX 短裤 usable 规则：号码即可生成；XL/SUNDAG/ER/EM 可选按 size 匹配；生成后删模板；MCP 固定英文失败文案 → backlog 已知约束
 [2026-12-01 13:40] FIX 短裤扫不到：放宽 bitmap/近方形短裤面板检测，未命名数字当短裤号，UI 增加 Start Shorts → backlog 已知约束
 [2026-12-01 11:56] FIX 短裤生成误用顶部穿着 mockup：面板检测排除 mockup/过高瘦轮廓，正背尺寸需匹配，UI 标注 джерси/шорт → backlog 已知约束
 

@@ -131,6 +131,7 @@ def register_tools():
     mcp.add_tool(vision.view_canvas)
 
     mcp.add_tool(jersey.scan_jersey_rows)
+    mcp.add_tool(jersey.list_usable_shorts_templates)
     mcp.add_tool(jersey.set_jersey_player)
     mcp.add_tool(jersey.set_jersey_players)
     mcp.add_tool(jersey.duplicate_jersey_rows)

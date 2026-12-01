@@ -101,6 +101,7 @@
 
 ## 已知约束
 
+- [2026-12-01] **[已修复] “no usable shorts template / needs XL+SUNDAG/ER/EM” 假拒绝**：该英文句并非旧代码抛出的，是桌面 LLM 自编的过严规则；用户短裤板只有号码 "9"。已固化真实规则并写进工具返回/ docstring：usable shorts = 两片相近平板 + 至少一个号码；XL/SUNDAG/ER/EM **可选**（有则按 roster `size` 匹配模板）。`list_usable_shorts_templates` 失败时返回固定英文说明；Start Shorts 两边号码都改、按 size 选模板、生成后删除用过的模板行。
 - [2026-12-01] **[已修复] 短裤生成误用顶部穿着 mockup**：同一 CDR 里顶部是穿着效果图（jersey+shorts mockup），底部才是印刷平板（球衣片 + 短裤片）。旧 `_collect` 凡是 >200×200mm 的形状都当面板，mockup 人形也进候选，按 Y 排成第 1 行后被默认当作模板复制——用户反馈"on short generation it is using mockup"。已改：排除文字/名称或图层含 mockup/过高瘦比例；正背配对要求尺寸接近；UI 标注 джерси/шорт。
 - [2026-12-01] **[已修复] 短裤完全扫不到、无法生成**：上一版为挡 mockup 把 **所有 bitmap 面板都排除**，而用户的短裤印刷片经常是整片位图/近方形（h/w 约 1.0~1.3），结果 `shorts_rows=0`。另外短裤号码常常是普通美术字 "9"（没有 `REF_*` 名），旧逻辑只认命名文字。已改：bitmap 只要不是过高瘦 mockup 就保留；`_MIN_PANEL_SIZE=120`；短裤判定 `h/w≤1.40`；未命名纯数字文字挂到短裤行当号码；UI 增加 **Start Shorts**（只复制+改号，不做球衣身体尺寸 resize）。
 
