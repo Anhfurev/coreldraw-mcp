@@ -674,23 +674,51 @@ if st.session_state.get("pending_roster"):
     scan_rows = (template_scan.data or {}).get("rows", []) if template_scan.success else []
     source_row = None
     if scan_rows:
-        row_labels = [f"Мөр {r['row']}: {r['team']} / {r['name']} #{r['number']}" for r in scan_rows]
-        # Анхны сонголт: "TEAM"/"NAME" гэсэн жинхэнэ бус placeholder биш мөрийг илүүд үзнэ —
-        # гэхдээ энэ зөвхөн анхны сонголт, хэрэглэгч доороос үргэлж өөрчилж болно.
+        def _row_label(r: dict) -> str:
+            kind = r.get("kind") or "jersey"
+            kind_tag = "🩳 шорт" if kind == "shorts" else "👕 джерси"
+            size = ""
+            if r.get("panel_w") and r.get("panel_h"):
+                size = f" · {r['panel_w']:.0f}×{r['panel_h']:.0f}mm"
+            return (
+                f"Мөр {r['row']} [{kind_tag}{size}]: "
+                f"{r.get('team') or '—'} / {r.get('name') or '—'} #{r.get('number') or '—'}"
+            )
+
+        row_labels = [_row_label(r) for r in scan_rows]
+        # Анхны сонголт: жинхэнэ джерси мөр (шорт/mockup биш, TEAM/NAME placeholder биш).
+        # Шорт үүсгэхэд хэрэглэгч доороос шортын мөрийг сонгоно — автоматаар mockup/дээд
+        # мөрийг бүү ав (өмнө нь яг энэ шалтгаанаар шорт generation mockup хуулдаг байсан).
         default_idx = next(
-            (i for i, r in enumerate(scan_rows) if r["team"] != "TEAM" and r["name"] != "NAME"), 0
+            (
+                i for i, r in enumerate(scan_rows)
+                if r.get("kind") != "shorts"
+                and r.get("team") != "TEAM"
+                and r.get("name") != "NAME"
+            ),
+            next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0),
         )
         chosen_label = st.selectbox(
-            "🎯 Загвар джерси (CorelDRAW-с илрүүлсэн, үүнээс хуулбарлаж шинэ мөр үүсгэнэ)",
+            "🎯 Загвар (CorelDRAW-с илрүүлсэн хэвлэлийн ПАНЕЛЬ — mockup биш; үүнээс хуулна)",
             row_labels,
             index=default_idx,
             key="jersey_source_row_label",
         )
         source_row = scan_rows[row_labels.index(chosen_label)]["row"]
+        chosen_kind = scan_rows[row_labels.index(chosen_label)].get("kind") or "jersey"
+        if chosen_kind == "shorts":
+            st.info("Сонгосон мөр = шортын хэвлэлийн панел (mockup биш). Шорт хуулбарлахад зөв.")
         if len(scan_rows) > 1:
-            st.caption(f"⚠️ CorelDRAW-д нийт {len(scan_rows)} мөр илэрлээ — дээрээс зөв загвараа сонгосон эсэхээ шалгаарай.")
+            st.caption(
+                f"⚠️ CorelDRAW-д нийт {len(scan_rows)} мөр илэрлээ "
+                f"(джерси/шорт панел; дээд талын wearing mockup орохгүй) — "
+                f"зөв загвараа сонгосон эсэхээ шалгаарай."
+            )
     else:
-        st.error("⚠️ CorelDRAW-с ямар ч джерси мөр (REF_* нэртэй объект) илэрсэнгүй. Эхлээд загвар нэг мөр бэлдэнэ үү — «Start Jersey» ажиллахгүй.")
+        st.error(
+            "⚠️ CorelDRAW-с хэвлэлийн панел хос (джерси/шорт) илэрсэнгүй. "
+            "Дээд талын wearing mockup орохгүй — эхлээд хавтгай панел бэлдэнэ үү."
+        )
 
     # st.data_editor өөрөө нүдийг өнгөлж чадахгүй (canvas дээр зурагддаг тул CSS хүрэхгүй) —
     # харин st.data_editor-ийг бүрэн хасахад засварлах боломж алга болдог тул үүний оронд

@@ -13,6 +13,8 @@
 
 ---
 
+[2026-12-01 11:56] FIX 短裤生成误用顶部穿着 mockup：面板检测排除 mockup/位图/过高瘦轮廓，正背尺寸需匹配，UI 标注 джерси/шорт → backlog 已知约束
+
 [2026-09-11 19:58] FIX 补提交上一 session 遗留的未提交改动（vision.py 视觉预览工具 + shapes.py/text.py 图形文字工具补全 + e2e 测试），解决 HEAD 曾处于"工具已在 server.py 注册但函数未实现、import 会失败"的破损状态（详见 backlog.md 已知约束）；推送到用户 GitHub 仓库 Anhfurev/coreldraw-mcp（master→main, commit 4c22937）；并解答了在另一台电脑获取代码的方式（git clone，非 GitHub Desktop 必需）。
 
 [2026-09-06 19:50] FIX 行间距 300+mm 的真正根因（文字悬空）+ 新工具压缩已有行间距到 20mm + 每行标签改写性别/项目/材质。用户发截图："gap too much"。根因：REF_FRONT_NUM 一直挂在自己面板下方 307.8mm（从最早手搭的参考件遗留，一直没人修过垂直位置），duplicate_jersey_rows 的 20mm 间距算法本身没错（按整行真实最低点算），但这个最低点被悬空文字拖远了几百mm，于是"规则遵守了"但面板间空出300+mm。新增 `_snap_text_to_panel_bottom()`，接入 resize_jersey_row（以后生成自动修正，不会复发）和 recenter_jersey_texts（一次性修好已有18行的文字悬空）。但文字修正不会让已经生成的面板本身挪位置——新增 `compact_jersey_rows()`：从最顶行开始，后续每行整体（不拆散内容）平移到与上一行恰好20mm，逐行级联。已在一次性测试文档验证（150mm人为间距→全部20.0mm），应用到用户真实文档：17个间距从300+mm不等精确变成20.0mm，18行姓名/号码/居中全部保持不变。另外用户要求性别/项目信息写进每行小标签（"像3016那样"），已把 set_jersey_material 调用的内容从纯材质码改成"性别·项目·材质"拼接字符串，页面顶部的 set_batch_header 保留作为额外概览。

@@ -32,10 +32,24 @@ from core.models import ToolResult
 
 _CDR_MILLIMETER = 3
 
+# CorelDRAW cdrShapeType（与 jersey 里实测一致：文字=6；shapes.py 的 TYPE_MAP 有误勿抄）
+_CDR_RECTANGLE = 1
+_CDR_BITMAP = 5
+_CDR_TEXT = 6
+_CDR_GROUP = 7
+
 _NAME_BACK_NAME = "REF_BACK_NAME"
 _NAME_BACK_NUM = "REF_BACK_NUM"
 _NAME_FRONT_NUM = "REF_FRONT_NUM"
 _NAME_FRONT_TEAM = "REF_FRONT_TEAM"
+
+# 印刷平板面板 vs 穿着效果图（mockup）——2026-12-01：用户反馈短裤生成时错把
+# 顶部穿着 mockup 当模板复制。旧逻辑凡是 >200×200mm 的形状都当面板，mockup
+# 人形/成衣预览也会进候选，且按 Y 排在第 1 行被默认选中。
+_MIN_PANEL_SIZE = 200.0  # mm
+_MAX_PRINT_ASPECT = 1.85  # height/width；穿着 mockup（衣+裤）通常更高
+_PANEL_SIZE_MATCH_TOL = 0.12  # 正/背面板尺寸相差超过 12% 则不配成一对
+_MOCKUP_NAME_HINTS = ("mockup", "mock", "preview", "mannequin", "3d", "worn")
 
 # 多位数号码的字间距（实测 -15 紧凑且自然，-30 过挤）
 _MULTI_CHAR_SPACING = -15.0
@@ -62,6 +76,67 @@ _MAX_LABEL_WIDTH = 120.0
 def _is_material_label(w: float, h: float) -> bool:
     """是否是面料标签那种小文字（必须又矮又窄，见 _MAX_LABEL_WIDTH 上面的说明）"""
     return h < _MIN_TEXT_HEIGHT and w < _MAX_LABEL_WIDTH
+
+
+def _panel_kind_from_size(w: float, h: float) -> str:
+    """按平板面板长宽比区分球衣/短裤印刷片（不是穿着 mockup）。
+    短裤平板多为横版或近方形；球衣平板为竖版。"""
+    if w <= 0 or h <= 0:
+        return "unknown"
+    if h / w <= 1.05:
+        return "shorts"
+    return "jersey"
+
+
+def _looks_like_worn_mockup(w: float, h: float) -> bool:
+    """穿着效果图（衣+裤一体）通常比印刷平板更高瘦。"""
+    return w > 0 and h / w > _MAX_PRINT_ASPECT
+
+
+def _name_or_layer_looks_mockup(shape) -> bool:
+    try:
+        name = (shape.Name or "").lower()
+    except Exception:
+        name = ""
+    try:
+        layer = (shape.Layer.Name or "").lower()
+    except Exception:
+        layer = ""
+    blob = f"{name} {layer}"
+    return any(hint in blob for hint in _MOCKUP_NAME_HINTS)
+
+
+def _is_panel_shape(shape) -> bool:
+    """是否为可批量复制的印刷平板面板（球衣或短裤），排除穿着 mockup / 位图 / 文字。"""
+    try:
+        w, h = shape.SizeWidth, shape.SizeHeight
+    except Exception:
+        return False
+    if w <= _MIN_PANEL_SIZE or h <= _MIN_PANEL_SIZE:
+        return False
+    if _looks_like_worn_mockup(w, h):
+        return False
+    if _name_or_layer_looks_mockup(shape):
+        return False
+    try:
+        shape_type = shape.Type
+    except Exception:
+        return True
+    if shape_type in (_CDR_TEXT, _CDR_BITMAP):
+        return False
+    return True
+
+
+def _panels_size_compatible(a: dict, b: dict) -> bool:
+    """正/背印刷片尺寸应接近；mockup 视图或球衣片与短裤片不应配成一对。"""
+    for key in ("w", "h"):
+        left, right = a[key], b[key]
+        larger = max(left, right)
+        if larger <= 0:
+            return False
+        if abs(left - right) / larger > _PANEL_SIZE_MATCH_TOL:
+            return False
+    return True
 
 
 def _read_text(shape) -> str:
@@ -124,9 +199,12 @@ def _collect(doc) -> tuple[list[dict], list[dict]]:
         if name in (_NAME_BACK_NAME, _NAME_BACK_NUM, _NAME_FRONT_NUM, _NAME_FRONT_TEAM):
             if not _is_material_label(w, h):
                 texts.append({"shape": s, "name": name, "x": x, "y": y, "w": w, "h": h})
-        elif w > 200 and h > 200:
-            # 面板矩形：足够大、能把文字整个装进去的形状
-            panels.append({"x": x, "y": y, "w": w, "h": h})
+        elif _is_panel_shape(s):
+            # 印刷平板面板（球衣/短裤），不含穿着 mockup / 位图
+            panels.append({
+                "shape": s, "x": x, "y": y, "w": w, "h": h,
+                "kind": _panel_kind_from_size(w, h),
+            })
     return texts, panels
 
 
@@ -171,15 +249,15 @@ def _row_reference_centers(doc, row_obj: dict, all_anchors: list[float]) -> dict
     {key: center_x}. `_apply_one`-д дамжуулж ашиглана."""
     anchor_y = row_obj["anchor_y"]
     row_shapes = _row_shapes_by_y(doc, anchor_y, all_anchors)
-    row_panels = [s for s in row_shapes if s.SizeWidth > 200 and s.SizeHeight > 200]
+    row_panels = [s for s in row_shapes if _is_panel_shape(s)]
     if len(row_panels) != 2:
         return {}
     front_panel, back_panel = sorted(row_panels, key=lambda s: s.PositionX)
     midpoint_x = (front_panel.PositionX + front_panel.SizeWidth + back_panel.PositionX) / 2
     front_others = [s for s in row_shapes
-                    if s.PositionX < midpoint_x and not (s.SizeWidth > 200 and s.SizeHeight > 200)]
+                    if s.PositionX < midpoint_x and not _is_panel_shape(s)]
     back_others = [s for s in row_shapes
-                   if s.PositionX >= midpoint_x and not (s.SizeWidth > 200 and s.SizeHeight > 200)]
+                   if s.PositionX >= midpoint_x and not _is_panel_shape(s)]
     front_ref = _crosshair_center_x(front_others)
     if front_ref is None:
         front_ref = front_panel.PositionX + front_panel.SizeWidth / 2
@@ -197,7 +275,7 @@ def _row_side_panels(doc, row_obj: dict, all_anchors: list[float]) -> dict:
     панелийн аль нэгийг нь буцаана). `_snap_text_to_panel_bottom`-д ашиглана."""
     anchor_y = row_obj["anchor_y"]
     row_shapes = _row_shapes_by_y(doc, anchor_y, all_anchors)
-    row_panels = [s for s in row_shapes if s.SizeWidth > 200 and s.SizeHeight > 200]
+    row_panels = [s for s in row_shapes if _is_panel_shape(s)]
     if len(row_panels) != 2:
         return {}
     front_panel, back_panel = sorted(row_panels, key=lambda s: s.PositionX)
@@ -236,7 +314,9 @@ def _pair_panels(panels: list[dict]) -> list[dict]:
     """Панелиудыг ойролцоо Y координатаар хос болгоно (нүүр+ар тал = 1 мөр). Текст (нэр/
     дугаар/баг) байгаа эсэхээс огт хамаарахгүй — зөвхөн панелийн хосоор мөр гэж тодорхойлно,
     учир нь зарим джерси (дасгалжуулагч, дугааргүй дулаацуулах хувцас) нэр/дугааргүй байж
-    болно (хэрэглэгчийн 2026-09-06 өгсөн тодорхойлолт), харин панель үргэлж байдаг."""
+    болно (хэрэглэгчийн 2026-09-06 өгсөн тодорхойлолт), харин панель үргэлж байдаг.
+
+    尺寸必须接近：正/背印刷片同尺寸；球衣片与短裤片、或 mockup 与平板，不配成一对。"""
     used = set()
     pairs = []
     for i, p in enumerate(panels):
@@ -246,6 +326,8 @@ def _pair_panels(panels: list[dict]) -> list[dict]:
         for j, q in enumerate(panels):
             if j == i or j in used:
                 continue
+            if not _panels_size_compatible(p, q):
+                continue
             dist = abs(p["y"] - q["y"])
             if dist <= _PANEL_PAIR_Y_TOLERANCE and (best_dist is None or dist < best_dist):
                 best_j, best_dist = j, dist
@@ -254,19 +336,34 @@ def _pair_panels(panels: list[dict]) -> list[dict]:
         used.add(i)
         used.add(best_j)
         left, right = sorted([p, panels[best_j]], key=lambda s: s["x"])
-        pairs.append({"anchor_y": p["y"], "front_panel": left, "back_panel": right})
+        kind = left.get("kind") or _panel_kind_from_size(left["w"], left["h"])
+        pairs.append({
+            "anchor_y": p["y"],
+            "front_panel": left,
+            "back_panel": right,
+            "kind": kind,
+            "panel_w": round((left["w"] + right["w"]) / 2, 1),
+            "panel_h": round((left["h"] + right["h"]) / 2, 1),
+        })
     return sorted(pairs, key=lambda r: -r["anchor_y"])
 
 
 def _build_rows(texts: list[dict], panels: list[dict]) -> list[dict]:
-    """Панелийн хосоор "нэг джерси = нэг мөр" гэж тодорхойлно (текст—нэр/дугаар/баг—0-ээс 4
+    """Панелийн хосоор "нэг джерси/шорт = нэг мөр" гэж тодорхойлно (текст—нэр/дугаар/баг—0-ээс 4
     хүртэл ямар ч хослолоор байж болно, огт байхгүй байсан ч мөр гэж танигдана). Мөрийн
-    дугаар 1 = хуудасны хамгийн дээд мөр."""
+    дугаар 1 = хуудасны хамгийн дээд мөр。穿着 mockup 不进面板候选。"""
     pairs = _pair_panels(panels)
     if not pairs:
         return []
 
-    rows = [{"row": i + 1, "anchor_y": p["anchor_y"], "shapes": {}} for i, p in enumerate(pairs)]
+    rows = [{
+        "row": i + 1,
+        "anchor_y": p["anchor_y"],
+        "shapes": {},
+        "kind": p.get("kind", "jersey"),
+        "panel_w": p.get("panel_w"),
+        "panel_h": p.get("panel_h"),
+    } for i, p in enumerate(pairs)]
     row_anchors = [r["anchor_y"] for r in rows]
     for t in texts:
         nearest_anchor = min(row_anchors, key=lambda a: abs(a - t["y"]))
@@ -299,8 +396,12 @@ def _row_summary(row: dict, panels: list[dict], center_for: Optional[dict] = Non
             return None
         return round(t["x"] + t["w"] / 2 - center, 2)
 
+    kind = row.get("kind") or "jersey"
     return {
         "row": row["row"],
+        "kind": kind,
+        "panel_w": row.get("panel_w"),
+        "panel_h": row.get("panel_h"),
         "name": _content(_NAME_BACK_NAME),
         "number": _content(_NAME_BACK_NUM),
         "front_number": _content(_NAME_FRONT_NUM),
@@ -578,7 +679,7 @@ def duplicate_jersey_rows(source_row: int, count: int = 1) -> ToolResult:
         # Зөвхөн 2 панель (нүүр/ар) байгааг л шалгана — нэр/дугаар/баг текст 0-ээс 4 хүртэл
         # ямар ч хослолоор байж болно (дасгалжуулагч/дугааргүй джерси байж болно тул
         # тогтмол "хамгийн багадаа 8 хэлбэр" гэсэн хатуу шаардлага тавихгүй).
-        source_panel_count = sum(1 for s in source_shapes if s.SizeWidth > 200 and s.SizeHeight > 200)
+        source_panel_count = sum(1 for s in source_shapes if _is_panel_shape(s))
         if source_panel_count != 2:
             raise ValueError(
                 f"{source_row}-р мөрөнд яг 2 панель байх ёстой байтал {source_panel_count} олдлоо, "
@@ -695,10 +796,7 @@ def resize_jersey_row(row: int, width_cm: float, length_cm: float) -> ToolResult
         all_anchors = [r["anchor_y"] for r in rows]
         row_shapes = _row_shapes_by_y(doc, anchor_y, all_anchors)
 
-        def _is_panel(s):
-            return s.SizeWidth > 200 and s.SizeHeight > 200
-
-        row_panels = [s for s in row_shapes if _is_panel(s)]
+        row_panels = [s for s in row_shapes if _is_panel_shape(s)]
         if len(row_panels) != 2:
             raise ValueError(
                 f"{row}-р мөрөнд яг 2 панель байх ёстой байтал {len(row_panels)} олдлоо — "
@@ -712,8 +810,8 @@ def resize_jersey_row(row: int, width_cm: float, length_cm: float) -> ToolResult
         old_back_x = back_panel.PositionX
 
         midpoint_x = (front_panel.PositionX + front_panel.SizeWidth + back_panel.PositionX) / 2
-        front_others = [s for s in row_shapes if not _is_panel(s) and s.PositionX < midpoint_x]
-        back_others = [s for s in row_shapes if not _is_panel(s) and s.PositionX >= midpoint_x]
+        front_others = [s for s in row_shapes if not _is_panel_shape(s) and s.PositionX < midpoint_x]
+        back_others = [s for s in row_shapes if not _is_panel_shape(s) and s.PositionX >= midpoint_x]
 
         # 1) ЗӨВХӨН панелийг (background) шууд хэмжээг нь өөрчилнө — бичвэр огт хөндөгдөхгүй.
         front_panel.SizeWidth = target_w_mm
@@ -857,7 +955,7 @@ def set_jersey_material(rows: list, material: str) -> ToolResult:
             if not labels:
                 # Энэ мөрөнд шошго огт байхгүй бол панель тус бүрд нэгийг ӨӨРӨӨ үүсгэнэ
                 # (хэрэглэгчээс гараар нэмээрэй гэж гуйхаа болино).
-                row_panels = [s for s in row_shapes if s.SizeWidth > 200 and s.SizeHeight > 200]
+                row_panels = [s for s in row_shapes if _is_panel_shape(s)]
                 for panel in sorted(row_panels, key=lambda s: s.PositionX):
                     new_label = _create_material_label(doc, panel, material)
                     if new_label is not None:
@@ -1147,7 +1245,7 @@ def compact_jersey_rows() -> ToolResult:
         prev_panel_bottom = None
         for idx, row_obj in enumerate(all_rows):
             row_shapes = _row_shapes_by_y(doc, row_obj["anchor_y"], all_anchors)
-            row_panels = [s for s in row_shapes if s.SizeWidth > 200 and s.SizeHeight > 200]
+            row_panels = [s for s in row_shapes if _is_panel_shape(s)]
             if len(row_panels) != 2:
                 shifts.append({"row": row_obj["row"], "skipped": f"{len(row_panels)} панель олдлоо"})
                 prev_panel_bottom = None  # дараагийн мөрийг ч найдвартай тооцож чадахгүй тул алгасна
