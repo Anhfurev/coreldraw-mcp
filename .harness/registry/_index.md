@@ -13,7 +13,8 @@
 
 ---
 
-[2026-12-01 11:56] FIX 短裤生成误用顶部穿着 mockup：面板检测排除 mockup/位图/过高瘦轮廓，正背尺寸需匹配，UI 标注 джерси/шорт → backlog 已知约束
+[2026-12-01 13:40] FIX 短裤扫不到：放宽 bitmap/近方形短裤面板检测，未命名数字当短裤号，UI 增加 Start Shorts → backlog 已知约束
+[2026-12-01 11:56] FIX 短裤生成误用顶部穿着 mockup：面板检测排除 mockup/过高瘦轮廓，正背尺寸需匹配，UI 标注 джерси/шорт → backlog 已知约束
 
 [2026-09-11 19:58] FIX 补提交上一 session 遗留的未提交改动（vision.py 视觉预览工具 + shapes.py/text.py 图形文字工具补全 + e2e 测试），解决 HEAD 曾处于"工具已在 server.py 注册但函数未实现、import 会失败"的破损状态（详见 backlog.md 已知约束）；推送到用户 GitHub 仓库 Anhfurev/coreldraw-mcp（master→main, commit 4c22937）；并解答了在另一台电脑获取代码的方式（git clone，非 GitHub Desktop 必需）。
 

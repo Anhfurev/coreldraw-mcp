@@ -671,8 +671,10 @@ if st.session_state.get("pending_roster"):
     # харуулж, хэрэглэгчээр батлуулна — урьд нь source_row=1-ийг чимээгүй таамагласнаас болж
     # хэрэглэгчийн жинхэнэ бэлдсэн джерсийг олж чадаагүй асуудал давтагдахгүйн тулд.
     template_scan = scan_jersey_rows()
-    scan_rows = (template_scan.data or {}).get("rows", []) if template_scan.success else []
+    scan_data = template_scan.data or {} if template_scan.success else {}
+    scan_rows = scan_data.get("rows", [])
     source_row = None
+    chosen_kind = "jersey"
     if scan_rows:
         def _row_label(r: dict) -> str:
             kind = r.get("kind") or "jersey"
@@ -686,33 +688,43 @@ if st.session_state.get("pending_roster"):
             )
 
         row_labels = [_row_label(r) for r in scan_rows]
-        # Анхны сонголт: жинхэнэ джерси мөр (шорт/mockup биш, TEAM/NAME placeholder биш).
-        # Шорт үүсгэхэд хэрэглэгч доороос шортын мөрийг сонгоно — автоматаар mockup/дээд
-        # мөрийг бүү ав (өмнө нь яг энэ шалтгаанаар шорт generation mockup хуулдаг байсан).
-        default_idx = next(
-            (
-                i for i, r in enumerate(scan_rows)
-                if r.get("kind") != "shorts"
-                and r.get("team") != "TEAM"
-                and r.get("name") != "NAME"
-            ),
-            next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0),
-        )
+        shorts_n = int(scan_data.get("shorts_rows") or sum(1 for r in scan_rows if r.get("kind") == "shorts"))
+        jersey_n = int(scan_data.get("jersey_rows") or (len(scan_rows) - shorts_n))
+        # Хэрэв зөвхөн шорт илэрвэл шортыг сонго; үгүй бол джерсиг илүүд үзнэ.
+        if shorts_n and not jersey_n:
+            default_idx = next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0)
+        else:
+            default_idx = next(
+                (
+                    i for i, r in enumerate(scan_rows)
+                    if r.get("kind") != "shorts"
+                    and r.get("team") != "TEAM"
+                    and r.get("name") != "NAME"
+                ),
+                next((i for i, r in enumerate(scan_rows) if r.get("kind") == "shorts"), 0),
+            )
         chosen_label = st.selectbox(
-            "🎯 Загвар (CorelDRAW-с илрүүлсэн хэвлэлийн ПАНЕЛЬ — mockup биш; үүнээс хуулна)",
+            "🎯 Загвар (хэвлэлийн панел — mockup биш). Шорт үүсгэхийн тулд [🩳 шорт] мөрөө сонго.",
             row_labels,
             index=default_idx,
             key="jersey_source_row_label",
         )
-        source_row = scan_rows[row_labels.index(chosen_label)]["row"]
-        chosen_kind = scan_rows[row_labels.index(chosen_label)].get("kind") or "jersey"
+        chosen = scan_rows[row_labels.index(chosen_label)]
+        source_row = chosen["row"]
+        chosen_kind = chosen.get("kind") or "jersey"
+        st.caption(
+            f"Илэрсэн: джерси {jersey_n} · шорт {shorts_n} "
+            f"(дээд талын wearing mockup тооцогдохгүй)."
+        )
         if chosen_kind == "shorts":
-            st.info("Сонгосон мөр = шортын хэвлэлийн панел (mockup биш). Шорт хуулбарлахад зөв.")
-        if len(scan_rows) > 1:
-            st.caption(
-                f"⚠️ CorelDRAW-д нийт {len(scan_rows)} мөр илэрлээ "
-                f"(джерси/шорт панел; дээд талын wearing mockup орохгүй) — "
-                f"зөв загвараа сонгосон эсэхээ шалгаарай."
+            st.info(
+                "Сонгосон мөр = шортын хэвлэлийн панел. "
+                "«Start Shorts» дарж дугаарыг л солино (джерсийн биеийн хэмжээгээр resize хийхгүй)."
+            )
+        elif shorts_n == 0:
+            st.warning(
+                "Шортын панел илрээгүй. CorelDRAW дээр шортын ХАВТГАЙ 2 панел "
+                "(зүүн/баруун, ойролцоо хэмжээтэй) байгаа эсэхээ шалгаарай — mockup биш."
             )
     else:
         st.error(
@@ -789,139 +801,132 @@ if st.session_state.get("pending_roster"):
             if r.get("name") or r.get("number")
         ]
 
-    col1, col2, col3 = st.columns([1, 1, 1])
+    col1, col2, col3, col4 = st.columns([1, 1, 1, 1])
     with col1:
         if st.button("👁️ Урьдчилан харах", use_container_width=True):
             people = _roster_names_numbers()
-            st.info(f"{len(people)} шинэ джерси үүсгэнэ:")
+            st.info(f"{len(people)} шинэ мөр үүсгэнэ:")
             st.json(people)
+
+    def _run_batch(force_kind: str | None = None):
+        """force_kind='shorts'|'jersey'|None — None үед дээрх selectbox-ийн chosen_kind."""
+        people = _roster_names_numbers()
+        kind = force_kind or chosen_kind
+        if not people:
+            st.error("Хүснэгт хоосон байна — нэр эсвэл дугаар оруулаагүй байна.")
+            return
+        if not material:
+            st.error("Материал/fabric оруулаагүй байна — дээрх талбарт бичээд дахин дарна уу.")
+            return
+        if source_row is None:
+            st.error("Загвар панел илрээгүй тул үүсгэх боломжгүй — дээрх алдааг үзнэ үү.")
+            return
+        if force_kind == "shorts" and chosen_kind != "shorts":
+            st.error(
+                "Шорт үүсгэхийн тулд дээрээс [🩳 шорт] мөрөө сонго. "
+                "Одоо сонгосон мөр джерси/өөр төрөл байна."
+            )
+            return
+        if force_kind == "jersey" and chosen_kind == "shorts":
+            st.error("Джерси үүсгэхийн тулд [👕 джерси] мөрөө сонго.")
+            return
+
+        total_before = scan_jersey_rows()
+        total_before = (total_before.data or {}).get("total", 0) if total_before.success else 0
+        sizes = _roster_sizes()
+        do_resize = kind != "shorts"
+
+        new_rows: list[int] = []
+        dup_error = None
+        resize_errors = []
+        progress_bar = st.progress(0.0)
+        progress_text = st.empty()
+        label = "шорт" if kind == "shorts" else "джерси"
+        set_batch_mode(True)
+        try:
+            for i, (width_cm, length_cm) in enumerate(sizes):
+                who = people[i].get("name") or people[i].get("number") or f"#{i + 1}"
+                progress_text.info(f"⏳ {i + 1}/{len(sizes)} — «{who}» {label} үүсгэж байна…")
+                dup_result = duplicate_jersey_rows(source_row=source_row, count=1)
+                if not dup_result.success:
+                    dup_error = f"{i + 1}-р хүн дээр зогсов: {dup_result.error}"
+                    break
+                new_row = total_before + 1 + i
+                new_rows.append(new_row)
+                # Шортод джерсийн биеийн хэмжээний томьёо хэрэглэхгүй — зөвхөн хуулж дугаар солино.
+                if do_resize and width_cm and length_cm and width_cm > 0 and length_cm > 0:
+                    panel_width_cm = length_cm / 2
+                    panel_height_cm = width_cm + 7
+                    rsz = resize_jersey_row(new_row, width_cm=panel_width_cm, length_cm=panel_height_cm)
+                    if not rsz.success:
+                        resize_errors.append(f"{new_row}-р мөр: {rsz.error}")
+                progress_bar.progress((i + 1) / len(sizes))
+        finally:
+            set_batch_mode(False)
+            progress_bar.empty()
+            progress_text.empty()
+        if resize_errors:
+            st.warning("Зарим мөрийн хэмжээ өөрчлөгдсөнгүй: " + "; ".join(resize_errors))
+
+        if dup_error:
+            st.error(dup_error)
+            st.session_state.messages.append(
+                {"role": "assistant", "content": f"❌ {label} үүсгэж чадсангүй: {dup_error}"}
+            )
+            return
+
+        fill_updates = [{"row": r, **p} for r, p in zip(new_rows, people)]
+        fill_result = set_jersey_players(fill_updates, dry_run=False)
+        if not fill_result.success:
+            st.error(fill_result.error)
+            st.session_state.messages.append(
+                {"role": "assistant", "content": f"❌ Нэр/дугаар бичиж чадсангүй: {fill_result.error}"}
+            )
+            return
+
+        row_label_bits = [b for b in (gender_tag.upper(), (sport or "").upper(), material) if b]
+        row_label = " · ".join(row_label_bits) if row_label_bits else material
+        mat_result = set_jersey_material(new_rows, row_label)
+        labels_written = sum(
+            r.get("labels_updated", 0) for r in (mat_result.data or {}).get("results", [])
+        ) if mat_result.success else 0
+        if not mat_result.success:
+            st.warning(f"Нэр/дугаар бичигдсэн ч материалын шошго амжилтгүй: {mat_result.error}")
+
+        header_bits = [b for b in (gender_tag.upper(), (sport or "").upper(),
+                                   material, "зай 20mm") if b]
+        set_batch_header(" · ".join(header_bits))
+        st.success(f"{len(people)} {label} үүсгэж, мэдээллийг бичлээ!")
+
+        resized_count = sum(1 for w, l in sizes if do_resize and w and l and w > 0 and l > 0)
+        labels_created = sum(
+            r.get("labels_created", 0) for r in (mat_result.data or {}).get("results", [])
+        ) if mat_result.success else 0
+        summary = (
+            f"✅ {len(people)} {label} үүсгэлээ ({new_rows[0]}-{new_rows[-1]}-р мөр, "
+            f"{source_row}-р мөрийг загвар болгосон). "
+            f"Материал «{material}» — {labels_written} шошгонд бичив"
+            + (f" ({labels_created}-ыг нь шинээр үүсгэв). " if labels_created else ". ")
+        )
+        if do_resize:
+            summary += (
+                f"Хэмжээ: {resized_count}/{len(people)} хүнд панелийг өөрчилсөн"
+                + (f", {len(people) - resized_count} нь загвар мөрийн хэмжээгээр үлдсэн."
+                   if resized_count < len(people) else ".")
+            )
+        else:
+            summary += "Шорт: панелийн хэмжээг өөрчлөөгүй (зөвхөн дугаар)."
+        st.session_state.messages.append({"role": "assistant", "content": summary})
+        del st.session_state.pending_roster
+        st.rerun()
+
     with col2:
         if st.button("🏐 Start Jersey", type="primary", use_container_width=True):
-            people = _roster_names_numbers()
-            if not people:
-                st.error("Хүснэгт хоосон байна — нэр эсвэл дугаар оруулаагүй байна.")
-            elif not material:
-                st.error("Материал/fabric оруулаагүй байна — дээрх талбарт бичээд дахин дарна уу.")
-            elif source_row is None:
-                st.error("Загвар джерси илрээгүй тул үүсгэх боломжгүй — дээрх алдааг үзнэ үү.")
-            else:
-                # Дээрээс хэрэглэгчийн сонгосон (эсвэл автоматаар илрүүлсэн) жинхэнэ загвар
-                # мөрийг хуулбарлаж яг хэдэн хүн байгаагаар нь шинэ мөр үүсгэнэ, дараа нь яг
-                # тэр шинэ мөрүүдэд нэр/дугаарыг бичнэ.
-                #
-                # ЭНД ЗААВАЛ 1 нэгээр нь duplicate+resize хийх ёстой, бөөнөөр нь count=N дуудаад
-                # дараа нь тус тусад нь resize хийж болохгүй: duplicate_jersey_rows нэг удаад
-                # бүх шинэ мөрийг ЗАГВАРЫН (өмнөх, өөрчлөгдөөгүй) хэмжээгээр зайг нь тооцож
-                # байрлуулдаг тул хожим resize_jersey_row-ээр том болговол дараагийн мөртэй
-                # давхцах эрсдэлтэй (тестээр олж мэдсэн бодит асуудал). 1 нэгээр нь хийвэл
-                # duplicate_jersey_rows дуудагдах бүрд өмнөх мөрийн ЖИНХЭНЭ (аль хэдийн
-                # resize хийгдсэн бол шинэ хэмжээгээр) байдлыг харж зайг зөв тооцно.
-                total_before = scan_jersey_rows()
-                total_before = (total_before.data or {}).get("total", 0) if total_before.success else 0
-                sizes = _roster_sizes()
-
-                new_rows: list[int] = []
-                dup_error = None
-                resize_errors = []
-                # Явцыг харуулах — хэрэглэгч "show progress on website, I don't know the
-                # process, it is being lagged" гэж шаардсан: хүн бүрийн дараа шинэчилнэ.
-                progress_bar = st.progress(0.0)
-                progress_text = st.empty()
-                # CorelDRAW-ийн дэлгэц шинэ мөр бүрийн дараа дахин зурагдахгүй байхаар
-                # унтраана — олон хүнтэй үед "each by each, stopping" мэт удаан санагдахыг
-                # багасгана. Амжилттай ч, алдаатай ч ЗААВАЛ finally-д сэргээнэ, эс тэгвэл
-                # CorelDRAW цаашид ч дэлгэц шинэчлэхгүй хэвээр үлдэнэ.
-                set_batch_mode(True)
-                try:
-                    for i, (width_cm, length_cm) in enumerate(sizes):
-                        who = people[i].get("name") or people[i].get("number") or f"#{i + 1}"
-                        progress_text.info(f"⏳ {i + 1}/{len(sizes)} — «{who}» джерси үүсгэж байна…")
-                        dup_result = duplicate_jersey_rows(source_row=source_row, count=1)
-                        if not dup_result.success:
-                            dup_error = f"{i + 1}-р хүн дээр зогсов: {dup_result.error}"
-                            break
-                        new_row = total_before + 1 + i
-                        new_rows.append(new_row)
-                        # Нэр/дугаар бичихээс ӨМНӨ хэмжээг өөрчилнө — учир нь content бичсэний
-                        # дараа дахин SizeWidth/Height тохируулах ёсгүй (текст дахин суналт болно,
-                        # энэ дүрмийг өмнө нь бодит алдаагаар олж мэдсэн).
-                        #
-                        # Хүснэгтийн width_cm/length_cm бол ХҮНИЙ БИЕИЙН лавлагаа хэмжээ, панелийн
-                        # хэмжээ БИШ. Хэрэглэгчийн өгсөн хөрвүүлэх томьёо (2026-09-06 баталсан):
-                        #     панелийн ӨРГӨН  = length_cm ÷ 2     (жишээ 112 → 56)
-                        #     панелийн ӨНДӨР = width_cm + 7       (жишээ 68  → 75)
-                        # өөрөөр хэлбэл 68/112-той хүн → 56см өргөн × 75см өндөр панель.
-                        # (Эхлээд эсрэгээр нь буруу хийж, панель өргөн нь өндрөөсөө их болж
-                        # джерси биш харагдсан — хэрэглэгч зурган дээр заасны дараа зассан.)
-                        if width_cm and length_cm and width_cm > 0 and length_cm > 0:
-                            panel_width_cm = length_cm / 2
-                            panel_height_cm = width_cm + 7
-                            rsz = resize_jersey_row(new_row, width_cm=panel_width_cm, length_cm=panel_height_cm)
-                            if not rsz.success:
-                                resize_errors.append(f"{new_row}-р мөр: {rsz.error}")
-                        progress_bar.progress((i + 1) / len(sizes))
-                finally:
-                    set_batch_mode(False)
-                    progress_bar.empty()
-                    progress_text.empty()
-                if resize_errors:
-                    st.warning("Зарим мөрийн хэмжээ өөрчлөгдсөнгүй (нэр/дугаар хэвээр бичигдэнэ): "
-                               + "; ".join(resize_errors))
-
-                if dup_error:
-                    st.error(dup_error)
-                    st.session_state.messages.append(
-                        {"role": "assistant", "content": f"❌ Джерси үүсгэж чадсангүй: {dup_error}"}
-                    )
-                else:
-                    fill_updates = [
-                        {"row": r, **p} for r, p in zip(new_rows, people)
-                    ]
-                    fill_result = set_jersey_players(fill_updates, dry_run=False)
-                    if not fill_result.success:
-                        st.error(fill_result.error)
-                        st.session_state.messages.append(
-                            {"role": "assistant", "content": f"❌ Нэр/дугаар бичиж чадсангүй: {fill_result.error}"}
-                        )
-                    else:
-                        # Хэрэглэгчийн тодорхой хүсэлт: хүйс/спорт/материалыг мөр БҮРТ (жижиг
-                        # шошгонд, "3016" шиг) бичнэ — зөвхөн хуудасны дээд талд НЭГ удаа биш.
-                        row_label_bits = [b for b in (gender_tag.upper(), (sport or "").upper(), material) if b]
-                        row_label = " · ".join(row_label_bits) if row_label_bits else material
-                        mat_result = set_jersey_material(new_rows, row_label)
-                        labels_written = sum(
-                            r.get("labels_updated", 0) for r in (mat_result.data or {}).get("results", [])
-                        ) if mat_result.success else 0
-                        if not mat_result.success:
-                            st.warning(f"Нэр/дугаар бичигдсэн ч материалын шошго амжилтгүй: {mat_result.error}")
-
-                        # Хуудасны дээд талд БАС нэг товч гарчиг бичнэ (ерөнхий тойм харахад
-                        # хялбар байх зорилготой, мөр бүрийн шошгыг орлохгүй, нэмэлт).
-                        header_bits = [b for b in (gender_tag.upper(), (sport or "").upper(),
-                                                   material, "зай 20mm") if b]
-                        set_batch_header(" · ".join(header_bits))
-                        st.success(f"{len(people)} джерси үүсгэж, мэдээллийг бичлээ!")
-
-                        # Дуусаад чат руу нэг тайлан бичнэ — хэрэглэгчийн хүсэлт: зөвхөн
-                        # энэ хэсэгт л харагдаад ширээ дээрээс алга болчих success/warning
-                        # мессежийг чатын түүхэнд бас үлдээх (алгасахгүй, дараа буцаад харах боломжтой).
-                        resized_count = sum(1 for w, l in sizes if w and l and w > 0 and l > 0)
-                        labels_created = sum(
-                            r.get("labels_created", 0) for r in (mat_result.data or {}).get("results", [])
-                        ) if mat_result.success else 0
-                        summary = (
-                            f"✅ {len(people)} джерси үүсгэлээ ({new_rows[0]}-{new_rows[-1]}-р мөр, "
-                            f"{source_row}-р мөрийг загвар болгосон). "
-                            f"Материал «{material}» — {labels_written} шошгонд бичив"
-                            + (f" ({labels_created}-ыг нь шинээр үүсгэв). " if labels_created else ". ")
-                            + f"Хэмжээ: {resized_count}/{len(people)} хүнд панелийг өөрчилсөн"
-                            + (f", {len(people) - resized_count} нь загвар мөрийн хэмжээгээр үлдсэн "
-                               "(өргөн/урт тооцоогдоогүй)." if resized_count < len(people) else ".")
-                        )
-                        st.session_state.messages.append({"role": "assistant", "content": summary})
-                        del st.session_state.pending_roster
-                        st.rerun()
+            _run_batch(force_kind="jersey")
     with col3:
+        if st.button("🩳 Start Shorts", type="primary", use_container_width=True):
+            _run_batch(force_kind="shorts")
+    with col4:
         if st.button("❌ Цуцлах", use_container_width=True):
             del st.session_state.pending_roster
             st.rerun()

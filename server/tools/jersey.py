@@ -25,6 +25,7 @@
        固定半径在 resize_jersey_row 出现、行可以变得很大之后会失效
 """
 
+import re
 from typing import Optional
 
 from core.connection import get_connection
@@ -46,10 +47,16 @@ _NAME_FRONT_TEAM = "REF_FRONT_TEAM"
 # 印刷平板面板 vs 穿着效果图（mockup）——2026-12-01：用户反馈短裤生成时错把
 # 顶部穿着 mockup 当模板复制。旧逻辑凡是 >200×200mm 的形状都当面板，mockup
 # 人形/成衣预览也会进候选，且按 Y 排在第 1 行被默认选中。
-_MIN_PANEL_SIZE = 200.0  # mm
+#
+# 2026-12-01 follow-up：上一版把所有 bitmap 都排除，导致短裤印刷片（常为整片位图/
+# PowerClip 位图）完全扫不到；短裤长宽比也常略大于 1.0，被标成 jersey。
+_MIN_PANEL_SIZE = 120.0  # mm；短裤片可比球衣小，200 会漏检
 _MAX_PRINT_ASPECT = 1.85  # height/width；穿着 mockup（衣+裤）通常更高
-_PANEL_SIZE_MATCH_TOL = 0.12  # 正/背面板尺寸相差超过 12% 则不配成一对
+_SHORTS_MAX_ASPECT = 1.40  # height/width；短裤平板多为近方/略竖，球衣更竖
+_PANEL_SIZE_MATCH_TOL = 0.20  # 正/背允许 20%（一侧含号码时包围盒会略大）
 _MOCKUP_NAME_HINTS = ("mockup", "mock", "preview", "mannequin", "3d", "worn")
+_NAME_SHORT_NUM = "REF_SHORT_NUM"
+_DIGIT_NUMBER_RE = re.compile(r"^\s*\d{1,3}\s*$")
 
 # 多位数号码的字间距（实测 -15 紧凑且自然，-30 过挤）
 _MULTI_CHAR_SPACING = -15.0
@@ -80,10 +87,10 @@ def _is_material_label(w: float, h: float) -> bool:
 
 def _panel_kind_from_size(w: float, h: float) -> str:
     """按平板面板长宽比区分球衣/短裤印刷片（不是穿着 mockup）。
-    短裤平板多为横版或近方形；球衣平板为竖版。"""
+    短裤平板：横版、近方、或略竖（≤1.40）；更竖的按球衣。"""
     if w <= 0 or h <= 0:
         return "unknown"
-    if h / w <= 1.05:
+    if h / w <= _SHORTS_MAX_ASPECT:
         return "shorts"
     return "jersey"
 
@@ -106,8 +113,16 @@ def _name_or_layer_looks_mockup(shape) -> bool:
     return any(hint in blob for hint in _MOCKUP_NAME_HINTS)
 
 
+def _is_digit_number_text(content: str) -> bool:
+    """短裤/球衣号码：纯数字（可含空格），1~3 位。"""
+    return bool(_DIGIT_NUMBER_RE.match(content or ""))
+
+
 def _is_panel_shape(shape) -> bool:
-    """是否为可批量复制的印刷平板面板（球衣或短裤），排除穿着 mockup / 位图 / 文字。"""
+    """是否为可批量复制的印刷平板面板（球衣或短裤）。
+
+    排除：文字、穿着 mockup（过高瘦或名字/图层含 mockup）。
+    不排除 bitmap：短裤/球衣印刷片经常是整片位图；只靠比例+配对过滤 mockup。"""
     try:
         w, h = shape.SizeWidth, shape.SizeHeight
     except Exception:
@@ -122,7 +137,7 @@ def _is_panel_shape(shape) -> bool:
         shape_type = shape.Type
     except Exception:
         return True
-    if shape_type in (_CDR_TEXT, _CDR_BITMAP):
+    if shape_type == _CDR_TEXT:
         return False
     return True
 
@@ -184,27 +199,49 @@ def _collect(doc) -> tuple[list[dict], list[dict]]:
     试过，虽然对单个形状测试时数值一致、实测快 3 倍，但对某些形状（怀疑是带描边/效果的）
     GetBoundingBox() 返回的是视觉包围盒（可能含描边宽度等），与 Position/Size 这两组
     属性不是同一件事，真实文件上直接导致多个球衣的居中偏移从 <0.1mm 错报成 200+mm。
-    这里的性能优化必须等搞清楚两者的精确差异后再做，不能为了快而牺牲正确性。"""
+    这里的性能优化必须等搞清楚两者的精确差异后再做，不能为了快而牺牲正确性。
+
+    短裤号码经常没有 REF_* 名字（用户模板上只是普通美术字 "9"），因此这里也会收集
+    纯数字文字，供 _build_rows 挂到 shorts 行上。"""
     texts, panels = [], []
     shapes = doc.ActivePage.Shapes
     for i in range(1, shapes.Count + 1):
         s = shapes.Item(i)
         try:
-            name = s.Name
+            name = s.Name or ""
             x, y = s.PositionX, s.PositionY
             w, h = s.SizeWidth, s.SizeHeight
         except Exception:
             continue
 
-        if name in (_NAME_BACK_NAME, _NAME_BACK_NUM, _NAME_FRONT_NUM, _NAME_FRONT_TEAM):
+        if name in (
+            _NAME_BACK_NAME, _NAME_BACK_NUM, _NAME_FRONT_NUM, _NAME_FRONT_TEAM, _NAME_SHORT_NUM,
+        ):
             if not _is_material_label(w, h):
                 texts.append({"shape": s, "name": name, "x": x, "y": y, "w": w, "h": h})
-        elif _is_panel_shape(s):
-            # 印刷平板面板（球衣/短裤），不含穿着 mockup / 位图
+            continue
+
+        if _is_panel_shape(s):
             panels.append({
                 "shape": s, "x": x, "y": y, "w": w, "h": h,
                 "kind": _panel_kind_from_size(w, h),
             })
+            continue
+
+        # 未命名的短裤/球衣号码：Type=文字且内容是 1~3 位数字
+        try:
+            is_text = s.Type == _CDR_TEXT
+        except Exception:
+            is_text = False
+        if is_text and not _is_material_label(w, h):
+            content = _read_text(s)
+            if _is_digit_number_text(content):
+                texts.append({
+                    "shape": s,
+                    "name": _NAME_SHORT_NUM,
+                    "x": x, "y": y, "w": w, "h": h,
+                    "loose_digit": True,
+                })
     return texts, panels
 
 
@@ -351,7 +388,10 @@ def _pair_panels(panels: list[dict]) -> list[dict]:
 def _build_rows(texts: list[dict], panels: list[dict]) -> list[dict]:
     """Панелийн хосоор "нэг джерси/шорт = нэг мөр" гэж тодорхойлно (текст—нэр/дугаар/баг—0-ээс 4
     хүртэл ямар ч хослолоор байж болно, огт байхгүй байсан ч мөр гэж танигдана). Мөрийн
-    дугаар 1 = хуудасны хамгийн дээд мөр。穿着 mockup 不进面板候选。"""
+    дугаар 1 = хуудасны хамгийн дээд мөр。穿着 mockup 不进面板候选。
+
+    短裤行：若没有 REF_BACK_NUM，把 REF_SHORT_NUM / 未命名纯数字文字挂成号码，
+    这样 scan 和 set_jersey_players 都能改短裤上的 "9"。"""
     pairs = _pair_panels(panels)
     if not pairs:
         return []
@@ -363,14 +403,44 @@ def _build_rows(texts: list[dict], panels: list[dict]) -> list[dict]:
         "kind": p.get("kind", "jersey"),
         "panel_w": p.get("panel_w"),
         "panel_h": p.get("panel_h"),
+        "front_panel": p.get("front_panel"),
+        "back_panel": p.get("back_panel"),
     } for i, p in enumerate(pairs)]
     row_anchors = [r["anchor_y"] for r in rows]
-    for t in texts:
+
+    named = [t for t in texts if not t.get("loose_digit")]
+    loose_digits = [t for t in texts if t.get("loose_digit")]
+
+    for t in named:
         nearest_anchor = min(row_anchors, key=lambda a: abs(a - t["y"]))
         for r in rows:
             if r["anchor_y"] == nearest_anchor:
-                r["shapes"][t["name"]] = t
+                # REF_SHORT_NUM → 当作该行号码（优先给 shorts）
+                key = t["name"]
+                if key == _NAME_SHORT_NUM:
+                    if _NAME_BACK_NUM not in r["shapes"]:
+                        r["shapes"][_NAME_BACK_NUM] = t
+                else:
+                    r["shapes"][key] = t
                 break
+
+    # 未命名数字：只填还缺号码的行（短裤模板常见）
+    for t in loose_digits:
+        nearest_anchor = min(row_anchors, key=lambda a: abs(a - t["y"]))
+        for r in rows:
+            if r["anchor_y"] != nearest_anchor:
+                continue
+            if _NAME_BACK_NUM in r["shapes"] or _NAME_FRONT_NUM in r["shapes"]:
+                break
+            # 数字中心应落在该行某一面板的 X 范围内，避免挂到隔壁球衣行
+            cx = t["x"] + t["w"] / 2
+            panels_for_row = [p for p in (r.get("front_panel"), r.get("back_panel")) if p]
+            if panels_for_row and not any(
+                p["x"] - 5 <= cx <= p["x"] + p["w"] + 5 for p in panels_for_row
+            ):
+                break
+            r["shapes"][_NAME_BACK_NUM] = t
+            break
     return rows
 
 
@@ -416,10 +486,9 @@ def _row_summary(row: dict, panels: list[dict], center_for: Optional[dict] = Non
 
 
 def scan_jersey_rows() -> ToolResult:
-    """扫描当前页面的所有球衣，返回每件的行号、姓名、号码、队名，以及每个文字
-    相对所在面板真实几何中心的偏移量（mm，0 表示正好居中）。
-    用数据代替截图核查排版：偏移量非 0 就说明这个文字跑偏了，不需要导出图片用眼睛看。
-    行号 1 = 页面最上面那件，依次往下。"""
+    """扫描当前页面的所有球衣/短裤印刷行，返回行号、kind（jersey|shorts）、姓名、号码、
+    队名，以及居中偏移。短裤平板也会被识别（即使号码没有 REF_* 名字）。
+    行号 1 = 页面最上面那件，依次往下。穿着 mockup 不会进结果。"""
     conn = get_connection()
     if not conn.status.connected:
         return ToolResult.fail("CorelDRAW 未连接")
@@ -432,16 +501,26 @@ def scan_jersey_rows() -> ToolResult:
         texts, panels = _collect(doc)
         rows = _build_rows(texts, panels)
         all_anchors = [r["anchor_y"] for r in rows]
+        summaries = [
+            _row_summary(r, panels, _row_reference_centers(doc, r, all_anchors)) for r in rows
+        ]
+        shorts_n = sum(1 for s in summaries if s.get("kind") == "shorts")
+        jersey_n = sum(1 for s in summaries if s.get("kind") != "shorts")
         return {
             "total": len(rows),
+            "jersey_rows": jersey_n,
+            "shorts_rows": shorts_n,
             "panels_found": len(panels),
-            "rows": [_row_summary(r, panels, _row_reference_centers(doc, r, all_anchors)) for r in rows],
+            "rows": summaries,
         }
 
     result = conn.safe_call(_scan)
     if result["success"]:
         data = result["result"]
-        return ToolResult.ok(f"扫描到 {data['total']} 件球衣", **data)
+        return ToolResult.ok(
+            f"扫描到 {data['total']} 行（джерси {data['jersey_rows']} / шорт {data['shorts_rows']}）",
+            **data,
+        )
     return ToolResult.fail(result.get("error", "扫描球衣失败"))
 
 
@@ -454,12 +533,15 @@ def _apply_one(
     center_for: {key: center_x} — байвал (十字 тэмдэгт тулгуурлан урьдчилан тооцсон
     зэрэгцүүлэх X) үүнийг л ашиглана; байхгүй бол хуучин `_panel_center_x` fallback
     (crosshair мэдээлэлгүй үед ч ажиллах чадвартай хэвээр байлгах зорилготой)."""
+    kind = row_obj.get("kind") or "jersey"
     jobs = []
-    if name:
+    # 短裤行通常只有一个号码、没有队名/姓名——不要硬写不存在的 REF_*
+    if kind != "shorts" and name:
         jobs.append((_NAME_BACK_NAME, name))
     if number:
         jobs.append((_NAME_BACK_NUM, number))
-        jobs.append((_NAME_FRONT_NUM, number))
+        if kind != "shorts":
+            jobs.append((_NAME_FRONT_NUM, number))
 
     changes = []
     for key, content in jobs:
